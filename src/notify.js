@@ -27,7 +27,9 @@ const maskPhone = (p) => (p ? `••• ••• ${p.slice(-4)}` : null);
 
 export async function getPrefs(env, user) {
   const p = await ensurePrefs(env.DB, user.id);
+  const consent = await env.DB.prepare('SELECT 1 FROM email_consent WHERE user_id = ?').bind(user.id).first();
   return {
+    emailConsent: !!consent,
     emailEnabled: emailEnabled(env),
     smsEnabled: smsEnabled(env),
     emailVerified: !!user.email_verified_at,
@@ -47,6 +49,8 @@ export async function getPrefs(env, user) {
 export async function updatePrefs(env, user, body) {
   const p = await ensurePrefs(env.DB, user.id);
   const next = { ...p };
+  const consented = !!(await env.DB.prepare('SELECT 1 FROM email_consent WHERE user_id = ?').bind(user.id).first());
+  let consent = body.emailConsent === undefined ? consented : !!body.emailConsent;
 
   if (body.timezone !== undefined) {
     if (!validTimeZone(body.timezone)) throw new HttpError(400, 'Unknown time zone.');
@@ -54,9 +58,13 @@ export async function updatePrefs(env, user, body) {
   }
   if (body.wotdEmail !== undefined) {
     if (body.wotdEmail && !emailEnabled(env)) throw new HttpError(503, 'email-off');
+    if (body.wotdEmail && !consent) throw new HttpError(409, 'consent-required');
     next.wotd_email = body.wotdEmail ? 1 : 0;
   }
-  if (body.newsEmail !== undefined) next.news_email = body.newsEmail ? 1 : 0;
+  if (body.newsEmail !== undefined) {
+    if (body.newsEmail && !consent) throw new HttpError(409, 'consent-required');
+    next.news_email = body.newsEmail ? 1 : 0;
+  }
   if (body.proWaitlist !== undefined) next.pro_waitlist = body.proWaitlist ? 1 : 0;
   if (body.remindTime !== undefined) {
     if (!validClock(body.remindTime)) throw new HttpError(400, 'Pick a time on the quarter hour.');
@@ -66,12 +74,20 @@ export async function updatePrefs(env, user, body) {
   if (body.remindChannel !== undefined) {
     if (!CHANNELS.includes(body.remindChannel)) throw new HttpError(400, 'Unknown reminder channel.');
     if (body.remindChannel === 'email' && !emailEnabled(env)) throw new HttpError(503, 'email-off');
+    if (body.remindChannel === 'email' && !consent) throw new HttpError(409, 'consent-required');
     if (body.remindChannel === 'sms') {
       if (user.plan !== 'pro') throw new HttpError(403, 'pro-only');
       if (!smsEnabled(env)) throw new HttpError(503, 'sms-off');
       if (!p.phone_verified_at) throw new HttpError(409, 'phone-unverified');
     }
     next.remind_channel = body.remindChannel;
+  }
+
+  // Taking permission back switches every optional email off.
+  if (!consent) {
+    next.wotd_email = 0;
+    next.news_email = 0;
+    if (next.remind_channel === 'email') next.remind_channel = 'off';
   }
 
   const now = Date.now();
@@ -85,6 +101,11 @@ export async function updatePrefs(env, user, body) {
     .bind(next.timezone, next.wotd_email, next.wotd_next_at, next.news_email, next.pro_waitlist,
       next.remind_channel, next.remind_time, next.remind_skip_done, next.remind_next_at, user.id)
     .run();
+  if (consent && !consented) {
+    await env.DB.prepare('INSERT OR IGNORE INTO email_consent (user_id, granted_at) VALUES (?, ?)').bind(user.id, now).run();
+  } else if (!consent && consented) {
+    await env.DB.prepare('DELETE FROM email_consent WHERE user_id = ?').bind(user.id).run();
+  }
   return getPrefs(env, user);
 }
 
@@ -185,6 +206,7 @@ export async function unsubscribe(request, env, url) {
     all: "wotd_email = 0, wotd_next_at = NULL, news_email = 0, remind_channel = CASE remind_channel WHEN 'email' THEN 'off' ELSE remind_channel END, remind_next_at = CASE remind_channel WHEN 'email' THEN NULL ELSE remind_next_at END",
   };
   await env.DB.prepare(`UPDATE notify_prefs SET ${sets[list]} WHERE user_id = ?`).bind(userId).run();
+  if (list === 'all') await env.DB.prepare('DELETE FROM email_consent WHERE user_id = ?').bind(userId).run();
   return htmlPage({
     lang,
     title: T.done,
@@ -226,6 +248,7 @@ export async function runScheduled(env, now = Date.now()) {
       `SELECT np.user_id, np.timezone, np.unsub_token, u.email, us.base_lang
          FROM notify_prefs np JOIN users u ON u.id = np.user_id
          JOIN account_status a ON a.user_id = np.user_id AND a.email_verified_at IS NOT NULL
+         JOIN email_consent ec ON ec.user_id = np.user_id
          LEFT JOIN user_settings us ON us.user_id = np.user_id
         WHERE np.wotd_email = 1 AND np.wotd_next_at <= ? LIMIT ?`,
     )
@@ -249,8 +272,9 @@ export async function runScheduled(env, now = Date.now()) {
 
   // Lesson reminders (email, or text for Pro).
   const reminders = await env.DB.prepare(
-    `SELECT np.*, u.email, us.base_lang, a.email_verified_at, a.plan
+    `SELECT np.*, u.email, us.base_lang, a.email_verified_at, a.plan, ec.granted_at AS email_consent_at
        FROM notify_prefs np JOIN users u ON u.id = np.user_id
+       LEFT JOIN email_consent ec ON ec.user_id = np.user_id
        LEFT JOIN account_status a ON a.user_id = np.user_id
        LEFT JOIN user_settings us ON us.user_id = np.user_id
       WHERE np.remind_channel != 'off' AND np.remind_next_at <= ? LIMIT ?`,
@@ -262,7 +286,7 @@ export async function runScheduled(env, now = Date.now()) {
     try {
       const { streak, practisedToday } = await streakAndPractice(env.DB, r.user_id, localDate(r.timezone, now));
       const canSms = r.remind_channel === 'sms' && r.plan === 'pro' && r.phone && r.phone_verified_at && smsEnabled(env);
-      const canEmail = r.email_verified_at && emailEnabled(env);
+      const canEmail = r.email_verified_at && r.email_consent_at && emailEnabled(env);
       if (r.remind_skip_done && practisedToday) {
         stats.skipped++;
       } else if (canSms) {
