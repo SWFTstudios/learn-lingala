@@ -56,12 +56,24 @@ function smsPanel(p) {
   </div>`;
 }
 
-export function notifyCardHtml(p, { notice = '' } = {}) {
+// Asks permission before the first optional email: what we'd send, to which address.
+function consentPrompt(u) {
+  return `<div class="nt-consent" role="alertdialog" aria-labelledby="nt-consent-title">
+    <span class="nt-text"><b id="nt-consent-title">${t('nt.consentTitle')}</b><small>${t('nt.consentSub', { email: esc(u?.email) })}</small></span>
+    <div class="nt-consent-actions">
+      <button type="button" class="btn btn-primary btn-sm" data-action="consent-allow">${t('nt.consentAllow')}</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-action="consent-decline">${t('nt.consentDecline')}</button>
+    </div>
+  </div>`;
+}
+
+export function notifyCardHtml(p, { notice = '', asking = false } = {}) {
   const u = store.user();
   const emailOff = !p.emailEnabled;
   return `
     <h2 class="card-title">${icon('bell')} ${t('nt.title')}<span class="nt-saved" aria-live="polite"></span></h2>
     ${notice}
+    ${asking && !emailOff ? consentPrompt(u) : ''}
     ${
       emailOff
         ? `<p class="muted small nt-status">${t('nt.emailOff')}</p>`
@@ -92,6 +104,7 @@ export function notifyCardHtml(p, { notice = '' } = {}) {
       }
       ${smsPanel(p)}
     </div>
+    ${p.emailConsent && !emailOff ? `<p class="muted small"><button type="button" class="link-btn" data-action="consent-revoke">${t('nt.consentRevoke')}</button></p>` : ''}
     <p class="form-error nt-error" role="alert"></p>`;
 }
 
@@ -99,19 +112,26 @@ export function notifyCardHtml(p, { notice = '' } = {}) {
 export async function mountNotify(el, { notice = '' } = {}) {
   if (!el) return;
   let prefs;
+  let pending = null; // an email option the learner chose before allowing emails
   const error = (err) => {
     const box = el.querySelector('.nt-error');
     if (box) box.textContent = notifyError(err);
   };
   const draw = () => {
-    el.innerHTML = notifyCardHtml(prefs, { notice });
+    el.innerHTML = notifyCardHtml(prefs, { notice, asking: !!pending });
     notice = '';
   };
   const saved = () => {
     const s = el.querySelector('.nt-saved');
     if (s) s.textContent = t('nt.saved');
   };
+  const needsConsent = (body) =>
+    !prefs.emailConsent && (body.wotdEmail === true || body.newsEmail === true || body.remindChannel === 'email');
   const patch = async (body) => {
+    if (needsConsent(body)) {
+      pending = body;
+      return draw();
+    }
     try {
       prefs = await api('notify', { method: 'PATCH', body: { timezone: deviceTz(), ...body } });
       draw();
@@ -135,16 +155,30 @@ export async function mountNotify(el, { notice = '' } = {}) {
   el.addEventListener('change', (e) => {
     const name = e.target.dataset.pref;
     if (!name) return;
+    pending = null;
     patch({ [name]: e.target.type === 'checkbox' ? e.target.checked : e.target.value });
   });
   el.addEventListener('click', async (e) => {
     const channel = e.target.closest('[data-channel]')?.dataset.channel;
-    if (channel && channel !== prefs.remindChannel) return patch({ remindChannel: channel });
+    if (channel && channel !== prefs.remindChannel) {
+      pending = null;
+      return patch({ remindChannel: channel });
+    }
     const action = e.target.closest('[data-action]')?.dataset.action;
     if (!action) return;
     const btn = e.target.closest('button');
     btn.disabled = true;
     try {
+      if (action === 'consent-allow') {
+        const body = pending;
+        pending = null;
+        await patch({ emailConsent: true, ...body });
+      }
+      if (action === 'consent-decline') {
+        pending = null;
+        draw();
+      }
+      if (action === 'consent-revoke') await patch({ emailConsent: false });
       if (action === 'waitlist') await patch({ proWaitlist: true });
       if (action === 'resend') {
         await api('email/resend', { method: 'POST', body: {} });

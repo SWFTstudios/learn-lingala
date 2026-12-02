@@ -6,6 +6,7 @@ import chatSql from '../migrations/0002_chat.sql';
 import settingsSql from '../migrations/0003_settings.sql';
 import studySql from '../migrations/0004_study.sql';
 import notifySql from '../migrations/0005_notify.sql';
+import consentSql from '../migrations/0006_email_consent.sql';
 import { HttpError, json, readJson, checkOrigin, clientIp, getCookie, rateLimit } from './http.js';
 import { hashPassword, verifyPassword, burnPasswordCheck, newSessionToken, sha256Hex } from './crypto.js';
 import { chatTurn } from './chat.js';
@@ -16,7 +17,7 @@ import { emailEnabled, sendEmail, appUrl, verifyEmail, resetEmail } from './mail
 import { smsEnabled } from './sms.js';
 import { getPrefs, updatePrefs, startPhone, verifyPhone, removePhone, unsubscribe, runScheduled } from './notify.js';
 
-const schemaSql = `${initSql}\n${chatSql}\n${settingsSql}\n${studySql}\n${notifySql}`;
+const schemaSql = `${initSql}\n${chatSql}\n${settingsSql}\n${studySql}\n${notifySql}\n${consentSql}`;
 const BASE_LANGS = ['en', 'fr'];
 
 const SESSION_COOKIE = 'll_session';
@@ -382,6 +383,7 @@ async function deleteMe(request, env, url) {
     env.DB.prepare('DELETE FROM item_notes WHERE user_id = ?').bind(user.id),
     env.DB.prepare('DELETE FROM email_tokens WHERE user_id = ?').bind(user.id),
     env.DB.prepare('DELETE FROM notify_prefs WHERE user_id = ?').bind(user.id),
+    env.DB.prepare('DELETE FROM email_consent WHERE user_id = ?').bind(user.id),
     env.DB.prepare('DELETE FROM phone_codes WHERE user_id = ?').bind(user.id),
     env.DB.prepare('DELETE FROM sms_usage WHERE user_id = ?').bind(user.id),
     env.DB.prepare('DELETE FROM account_status WHERE user_id = ?').bind(user.id),
